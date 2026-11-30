@@ -26,6 +26,13 @@ export class Renderer {
 
   tb(p, H) { return this.fr2scr(applyH(H, p)); }
 
+  // is table point p in front of the camera for homography H?
+  zOk(p, H) {
+    const c = this.calib;
+    const ref = !c ? 1 : (H === c.H ? c.zs : (H === c.Hb ? c.zsb : 1));
+    return (H[6] * p.x + H[7] * p.y + H[8]) * (ref || 1) > 1e-9;
+  }
+
   poly(pts, H, style) {
     const c = this.ctx;
     c.save();
@@ -35,25 +42,29 @@ export class Renderer {
     if (style.glow) { c.shadowColor = style.glow; c.shadowBlur = style.blur || 10; }
     c.globalAlpha = style.alpha == null ? 1 : style.alpha;
     c.beginPath();
-    // subdivide so lines stay correct even if the homography bends near the horizon
-    let first = true;
+    // subdivide, and break the line where it passes behind the camera
+    let pen = false, any = false;
+    const put = (tp) => {
+      if (!this.zOk(tp, H)) { pen = false; return; }
+      const q = this.tb(tp, H);
+      if (pen) c.lineTo(q.x, q.y); else c.moveTo(q.x, q.y);
+      pen = true; any = true;
+    };
     for (let i = 0; i < pts.length; i++) {
       const a = pts[i];
-      if (i === 0) { const s = this.tb(a, H); c.moveTo(s.x, s.y); first = false; continue; }
+      if (i === 0) { put(a); continue; }
       const b = pts[i - 1];
-      const n = 6;
-      for (let k = 1; k <= n; k++) {
-        const q = this.tb({ x: b.x + (a.x - b.x) * k / n, y: b.y + (a.y - b.y) * k / n }, H);
-        c.lineTo(q.x, q.y);
-      }
+      const n = Math.max(6, Math.min(40, Math.round(Math.hypot(a.x - b.x, a.y - b.y) / 60)));
+      for (let k = 1; k <= n; k++) put({ x: b.x + (a.x - b.x) * k / n, y: b.y + (a.y - b.y) * k / n });
     }
-    if (!first) c.stroke();
+    if (any) c.stroke();
     c.restore();
   }
 
   ballRadiusScr(p, Hb) { return R * scaleAt(Hb, p) * this.view.s; }
 
   ring(p, Hb, style) {
+    if (!this.zOk(p, Hb)) return { s: { x: -999, y: -999 }, r: 0 };
     const c = this.ctx, s = this.tb(p, Hb), r = (style.r || 1) * this.ballRadiusScr(p, Hb);
     c.save();
     c.strokeStyle = style.color; c.lineWidth = style.width || 2;
@@ -68,6 +79,7 @@ export class Renderer {
   }
 
   dot(p, H, color, rad = 4) {
+    if (!this.zOk(p, H)) return;
     const c = this.ctx, s = this.tb(p, H);
     c.save(); c.fillStyle = color; c.shadowColor = color; c.shadowBlur = 8;
     c.beginPath(); c.arc(s.x, s.y, rad, 0, Math.PI * 2); c.fill(); c.restore();
@@ -173,6 +185,50 @@ export class Renderer {
       this.pill(g.x, g.y + rr + 22, opts.label, { size: 14, bold: true });
     }
     if (cueBall && opts.hideCueRing !== true) this.ring(cueBall, Hb, { color: '#fff', width: 2.5, r: 1.35, glow: '#fff' });
+  }
+
+  crosshair(x, y, color = '#ffffff') {
+    const c = this.ctx;
+    c.save(); c.strokeStyle = color; c.lineWidth = 2; c.shadowColor = 'rgba(0,0,0,.8)'; c.shadowBlur = 4;
+    c.beginPath(); c.arc(x, y, 14, 0, Math.PI * 2); c.stroke();
+    c.beginPath(); c.moveTo(x - 24, y); c.lineTo(x - 8, y); c.moveTo(x + 8, y); c.lineTo(x + 24, y);
+    c.moveTo(x, y - 24); c.lineTo(x, y - 8); c.moveTo(x, y + 8); c.lineTo(x, y + 24); c.stroke();
+    c.restore();
+  }
+
+  aim(calib, a) {
+    const Hb = calib.Hb;
+    const good = a.potted != null && a.cueScratch == null;
+    const col = good ? '#3dff7a' : '#ff3b3b';
+    const glow = good ? 'rgba(61,255,122,0.9)' : 'rgba(255,59,59,0.9)';
+    // white ball path (with cushion bounces) to the contact point
+    this.poly(a.pre, Hb, { color: col, width: 4, glow, blur: 14 });
+    for (let i = 1; i < a.pre.length - 1; i++) this.dot(a.pre[i], Hb, col, 4);
+    if (a.ghost) {
+      this.ring(a.ghost, Hb, { color: '#ffffff', width: 2.2, fill: good ? 'rgba(61,255,122,0.28)' : 'rgba(255,59,59,0.28)', glow: col, blur: 12 });
+      this.poly(a.objPath, Hb, { color: col, width: 3.6, glow, blur: 14 });
+      const end = a.objPath[a.objPath.length - 1];
+      if (a.potted != null) {
+        const pk = POCKETS[a.potted];
+        if (this.zOk(pk, calib.H)) {
+          const ps = this.tb({ x: pk.x, y: pk.y }, calib.H);
+          const c = this.ctx;
+          c.save(); c.strokeStyle = col; c.lineWidth = 3; c.shadowColor = col; c.shadowBlur = 16;
+          c.beginPath(); c.arc(ps.x, ps.y, Math.max(10, 2.2 * R * scaleAt(calib.H, pk) * this.view.s), 0, Math.PI * 2); c.stroke(); c.restore();
+          this.pill(ps.x, ps.y - 30, 'כיס ✓', { size: 13, bold: true, color: col });
+        }
+      } else if (end) {
+        this.ring(end, Hb, { color: col, width: 2, dash: [4, 3] });
+      }
+      if (a.after && a.after.path.length > 1) {
+        const ac = a.cueScratch != null ? '#ff3b3b' : 'rgba(255,255,255,0.85)';
+        this.poly(a.after.path, Hb, { color: ac, width: 2.2, dash: [8, 7] });
+        this.ring(a.after.end, Hb, { color: ac, width: 1.8, fill: 'rgba(255,255,255,0.15)' });
+      }
+    } else if (a.pre.length) {
+      const e = a.pre[a.pre.length - 1];
+      this.ring(e, Hb, { color: col, width: 2, dash: [4, 3] });
+    }
   }
 
   minimap(rect, balls, shots, selShot, selId) {

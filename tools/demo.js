@@ -75,9 +75,32 @@ export class DemoCamera {
     return { x: u * cs - v * sn + this.w / 2, y: u * sn + v * cs + this.h / 2, z: cz };
   }
 
+  camCoords(P) {
+    const { x, y, z, C } = this.cam;
+    const d = [P[0] - C[0], P[1] - C[1], P[2] - C[2]];
+    return [x[0] * d[0] + x[1] * d[1] + x[2] * d[2], y[0] * d[0] + y[1] * d[1] + y[2] * d[2], z[0] * d[0] + z[1] * d[1] + z[2] * d[2]];
+  }
+
+  projCam(q) {
+    let u = this.f * q[0] / q[2], v = this.f * q[1] / q[2];
+    const cs = Math.cos(this.roll), sn = Math.sin(this.roll);
+    return { x: u * cs - v * sn + this.w / 2, y: u * sn + v * cs + this.h / 2, z: q[2] };
+  }
+
+  // polygon on a plane, clipped against the near plane (z > 40 mm)
   polyPlane(pts, fill) {
+    const near = 40;
+    const P = pts.map((p) => this.camCoords([p[0], p[1], p[2] || 0]));
+    const out = [];
+    for (let i = 0; i < P.length; i++) {
+      const a = P[i], b = P[(i + 1) % P.length];
+      const ia = a[2] > near, ib = b[2] > near;
+      if (ia) out.push(a);
+      if (ia !== ib) { const t = (near - a[2]) / (b[2] - a[2]); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, near]); }
+    }
+    if (out.length < 3) return;
     const c = this.ctx; c.fillStyle = fill; c.beginPath();
-    pts.forEach((p, i) => { const q = this.proj([p[0], p[1], p[2] || 0]); if (i) c.lineTo(q.x, q.y); else c.moveTo(q.x, q.y); });
+    out.forEach((q, i) => { const s2 = this.projCam(q); if (i) c.lineTo(s2.x, s2.y); else c.moveTo(s2.x, s2.y); });
     c.closePath(); c.fill();
   }
 
@@ -90,6 +113,7 @@ export class DemoCamera {
   render(dt = 0, moving = false) {
     this.time += dt;
     let C = this.camPos.slice(), T = this.target.slice();
+    if (window.__demoPov) { C = [250, 620, 520]; T = [1500, 760, 0]; this.f = 0.72 * this.w; }
     this.roll = 0;
     if (moving) {
       const t = this.time;
@@ -118,12 +142,13 @@ export class DemoCamera {
     // baulk line & D
     c.strokeStyle = 'rgba(255,255,255,0.5)'; c.lineWidth = 1;
     const a = this.proj([737, 0, 0]), b = this.proj([737, W, 0]);
-    c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+    if (a.z > 40 && b.z > 40) { c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke(); }
     // balls (far to near)
     const order = this.balls.map((bl) => ({ bl, z: this.proj([bl.x, bl.y, R]).z })).sort((p, q) => q.z - p.z);
     for (const { bl } of order) this.circlePlane(bl.x + 14, bl.y - 10, 0.6, R * 1.15, 'rgba(0,30,10,0.35)');
     for (const { bl } of order) {
       const p = this.proj([bl.x, bl.y, R]);
+      if (p.z < 60) continue;
       const r = this.f * R / p.z;
       const base = bl.color === 'green' ? '#0b5427' : BALL_HEX[bl.color];
       const gr = c.createRadialGradient(p.x - r * 0.35, p.y - r * 0.4, r * 0.08, p.x, p.y, r * 1.05);
@@ -132,12 +157,15 @@ export class DemoCamera {
     }
     // a cue lying on the cloth and a chalk cube on the rail (must not become balls)
     const c1 = this.proj([1150, 260, 15]), c2 = this.proj([2350, 120, 15]);
-    c.strokeStyle = '#c9a36a'; c.lineWidth = Math.max(2, this.f * 13 / c1.z); c.lineCap = 'round';
-    c.beginPath(); c.moveTo(c1.x, c1.y); c.lineTo(c2.x, c2.y); c.stroke();
+    if (c1.z > 60 && c2.z > 60) {
+      c.strokeStyle = '#c9a36a'; c.lineWidth = Math.max(2, this.f * 13 / c1.z); c.lineCap = 'round';
+      c.beginPath(); c.moveTo(c1.x, c1.y); c.lineTo(c2.x, c2.y); c.stroke();
+    }
     this.polyPlane([[2000, W + 60, 1], [2030, W + 60, 1], [2030, W + 90, 1], [2000, W + 90, 1]], '#2a6fd0');
     // overhead lamp hot spots
     for (const lx of [L * 0.25, L * 0.5, L * 0.75]) {
       const q = this.proj([lx, W / 2, 0]);
+      if (q.z < 60) continue;
       const rg = c.createRadialGradient(q.x, q.y, 0, q.x, q.y, w * 0.12);
       rg.addColorStop(0, 'rgba(255,255,230,0.16)'); rg.addColorStop(1, 'rgba(255,255,230,0)');
       c.fillStyle = rg; c.fillRect(0, 0, w, h);

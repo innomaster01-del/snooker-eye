@@ -116,6 +116,52 @@ async function run(viewport, name) {
   await page.close();
 }
 
+async function pov(viewport, name) {
+  const page = await browser.newPage({ viewport, deviceScaleFactor: 2, hasTouch: true });
+  page.on('pageerror', (e) => errors.push(`${name}: ${e.stack}`));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()}`); });
+  await page.addInitScript(() => { window.__demoPov = true; });
+  await page.addInitScript(FAKE_CAMERA);
+  await page.goto(`http://localhost:${port}/index.html`);
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => window.__snooker.setMode('hand'));
+  await page.waitForTimeout(3500);
+  const st = await page.evaluate(() => ({ partial: window.__snooker.S.partial, f: window.__snooker.S.calib && window.__snooker.S.calib.f, orient: window.__snooker.S.calib && window.__snooker.S.calib.orient }));
+  console.log(`[${name}] calib`, JSON.stringify(st));
+  const r = score(await page.evaluate(MEASURE), `${name} pov`);
+  if (!st.partial || r.missing > 4 || r.extra.length > 2 || r.mean > 40) fail++;
+  // aim the white at the brown (behind it, towards the middle of the baulk area) via crosshair = whatever is in the middle
+  await page.screenshot({ path: path.join(out, `${name}-pov-crosshair.png`) });
+  const aim = await page.evaluate(() => { const a = window.__snooker.S.aim.res; return a && { hit: a.hitColor, potted: a.potted, cut: a.cut && Math.round(a.cut) }; });
+  console.log(`[${name}] crosshair aim`, JSON.stringify(aim));
+  // lock aim straight through the pink towards the far corner pocket direction
+  await page.evaluate(() => {
+    const S = window.__snooker.S; const w = S.balls.find((b) => b.color === 'white'); const tgt = S.balls.find((b) => b.color === 'blue');
+    if (w && tgt) { S.aim.locked = { x: tgt.x + (tgt.x - w.x) * 0.2, y: tgt.y + (tgt.y - w.y) * 0.2 }; S.aim.key = ''; }
+  });
+  await page.waitForTimeout(800);
+  const aim2 = await page.evaluate(() => { const a = window.__snooker.S.aim.res; return a && { hit: a.hitColor, potted: a.potted, cut: a.cut && Math.round(a.cut) }; });
+  console.log(`[${name}] locked aim at blue`, JSON.stringify(aim2));
+  if (!aim2 || aim2.hit !== 'blue') fail++;
+  await page.screenshot({ path: path.join(out, `${name}-pov-locked.png`) });
+  // aim exactly at the ghost ball of the easiest direct pot -> must be green
+  const pot = await page.evaluate(async () => {
+    const S = window.__snooker.S; const m = await import('/js/shots.js');
+    const shots = m.findShots(S.balls, { maxCushions: 0, allowBank: false, allowCombo: false }).sort((a, b) => b.p - a.p);
+    const s0 = shots[0]; if (!s0) return null;
+    const w = S.balls.find((b) => b.color === 'white');
+    S.aim.locked = { x: w.x + (s0.ghost.x - w.x) * 1.3, y: w.y + (s0.ghost.y - w.y) * 1.3 }; S.aim.key = '';
+    S.set.power = 'auto';
+    await new Promise((r) => setTimeout(r, 600));
+    const a = S.aim.res; return { want: s0.targetColor, pocket: s0.pocket, hit: a && a.hitColor, potted: a && a.potted };
+  });
+  console.log(`[${name}] aim at easiest pot`, JSON.stringify(pot));
+  if (!pot || pot.potted == null) fail++;
+  await page.screenshot({ path: path.join(out, `${name}-pov-pot.png`) });
+  await page.close();
+}
+
+await pov({ width: 915, height: 412 }, 'landscape');
 await run({ width: 915, height: 412 }, 'landscape');
 await run({ width: 412, height: 915 }, 'portrait');
 await browser.close();

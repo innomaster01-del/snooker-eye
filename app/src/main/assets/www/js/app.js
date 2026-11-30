@@ -2,9 +2,9 @@
 // editing, analysis requests and drawing.
 import { TABLE, applyH, v } from './geom.js';
 import {
-  detectTable, calibrate, detectBalls, findBallAt, alignQuad, hsvArrays, BALL_HE, BALL_HEX, BALL_COLORS,
+  detectTable, calibrate, calibratePartial, detectBalls, findBallAt, alignQuad, hsvArrays, BALL_HE, BALL_HEX, BALL_COLORS,
 } from './vision.js';
-import { thicknessLabel, POCKETS } from './shots.js';
+import { thicknessLabel, POCKETS, simulateAim } from './shots.js';
 import { Renderer } from './render.js';
 import { ballSVG, elevationSVG, tipWords, tipMm, mountTipPad } from './tip.js';
 
@@ -23,7 +23,9 @@ function loadSettings() {
 function saveSettings() { try { localStorage.setItem('se.settings.v3', JSON.stringify(S.set)); } catch { /* storage unavailable */ } }
 
 const S = {
-  mode: 'photo', camReady: false, camError: null, tracks: [], lost: 0, cut: false,
+  mode: 'photo', camReady: false, camError: null, tracks: [], lost: 0, cut: false, partial: false,
+  aim: { on: true, locked: null, ang: null, res: null, key: '' },
+  fRatio: (() => { try { return Number(localStorage.getItem('se.fRatio')) || 0.72; } catch { return 0.72; } })(),
   frozen: null, frozenW: 0, frozenH: 0,
   quad: null, calib: null, hue: null, orient: 'auto', tableSeen: false,
   balls: [], nextId: 1, selId: null,
@@ -141,9 +143,15 @@ const proc2 = document.createElement('canvas');
 const pctx2 = proc2.getContext('2d', { willReadFrequently: true });
 function grabTable(src, calib, maxSide) {
   const { L, W } = TABLE, m = 140;
-  const pts = [{ x: -m, y: -m }, { x: L + m, y: -m }, { x: L + m, y: W + m }, { x: -m, y: W + m }].map((p) => applyH(calib.Hb, p));
-  let x0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p.x)))), x1 = Math.min(src.w, Math.ceil(Math.max(...pts.map((p) => p.x))));
-  let y0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p.y)))), y1 = Math.min(src.h, Math.ceil(Math.max(...pts.map((p) => p.y))));
+  let x0, x1, y0, y1;
+  if (calib.partial) {
+    const top = Math.min(calib.quad[1].y, calib.quad[2].y);
+    x0 = 0; x1 = src.w; y0 = Math.max(0, Math.floor(top - src.h * 0.08)); y1 = src.h;
+  } else {
+    const pts = [{ x: -m, y: -m }, { x: L + m, y: -m }, { x: L + m, y: W + m }, { x: -m, y: W + m }].map((p) => applyH(calib.Hb, p));
+    x0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p.x)))); x1 = Math.min(src.w, Math.ceil(Math.max(...pts.map((p) => p.x))));
+    y0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p.y)))); y1 = Math.min(src.h, Math.ceil(Math.max(...pts.map((p) => p.y))));
+  }
   if (x1 - x0 < 20 || y1 - y0 < 20) return null;
   const k = Math.min(1, maxSide / Math.max(x1 - x0, y1 - y0));
   const w = Math.max(1, Math.round((x1 - x0) * k)), h = Math.max(1, Math.round((y1 - y0) * k));
@@ -153,13 +161,23 @@ function grabTable(src, calib, maxSide) {
   return { img, xf: { k, ox: x0, oy: y0 }, hsv: hsvArrays(img) };
 }
 
-function setCalibFromQuad(quad, w, h) {
-  const c = calibrate(quad, w, h, Number(S.set.margin), S.orient);
+function setCalibFromQuad(quad, w, h, partial = S.partial) {
+  const c = partial
+    ? calibratePartial(quad, w, h, Number(S.set.margin), S.orient, S.fRatio)
+    : calibrate(quad, w, h, Number(S.set.margin), S.orient);
   if (!c) return false;
   if (S.orient === 'auto' && S.mode !== 'photo') S.orient = c.orient;
-  S.quad = quad; S.calib = c;
+  S.quad = quad; S.calib = c; S.partial = partial;
+  if (!partial && c.focalOk && S.mode !== 'photo' && c.elev > 12) {
+    // learn this phone's focal length from full views; used for low partial views
+    const r = c.f / Math.max(w, h);
+    if (r > 0.45 && r < 1.4) {
+      S.fRatio = S.fRatio * 0.95 + r * 0.05;
+      try { localStorage.setItem('se.fRatio', String(S.fRatio)); } catch { /* ignore */ }
+    }
+  }
   const bm = Math.min(w, h) * 0.012;
-  S.cut = quad.some((p) => p.x < bm || p.y < bm || p.x > w - bm || p.y > h - bm);
+  S.cut = !partial && quad.some((p) => p.x < bm || p.y < bm || p.x > w - bm || p.y > h - bm);
   return true;
 }
 
@@ -200,14 +218,14 @@ function processLive(src) {
   const g = grab(src, 640);
   if (S.mode === 'photo') {
     const t = detectTable(g.img, 1 / g.k, g.hsv);
-    if (t.ok) { setCalibFromQuad(t.quad, src.w, src.h); S.hue = t.hue; S.tableSeen = true; }
+    if (t.ok) { setCalibFromQuad(t.quad, src.w, src.h, !!t.partial); S.hue = t.hue; S.tableSeen = true; }
     else { S.tableSeen = t.reason === 'cut'; S.cut = t.reason === 'cut'; S.calib = null; }
     S.balls = [];
     return;
   }
   if ((S.mode === 'tripod' && !S.locked) || S.mode === 'hand') {
     const t = detectTable(g.img, 1 / g.k, g.hsv);
-    if (t.ok && S.quad && S.calib) {
+    if (t.ok && S.quad && S.calib && !!t.partial === S.partial) {
       // reject a sudden implausible change of the table's size on screen
       const area = (q) => Math.abs(q.reduce((a, p, i) => { const n = q[(i + 1) % 4]; return a + p.x * n.y - n.x * p.y; }, 0) / 2);
       const ratio = area(t.quad) / Math.max(1, area(S.quad));
@@ -216,8 +234,11 @@ function processLive(src) {
     if (t.ok) {
       S.hue = t.hue; S.lost = 0;
       let q = t.quad;
-      if (S.quad) {
-        const al = alignQuad(S.quad, t.quad);
+      const samePart = S.quad && !!t.partial === S.partial;
+      if (samePart) {
+        const al = t.partial
+          ? { quad: t.quad, dist: t.quad.reduce((a, p, i) => a + Math.hypot(p.x - S.quad[i].x, p.y - S.quad[i].y), 0) / 4 }
+          : alignQuad(S.quad, t.quad);
         q = al.quad;
         const diag = Math.hypot(src.w, src.h);
         const a = al.dist > diag * 0.05 ? 1 : (al.dist < diag * 0.004 ? 0.15 : 0.5);
@@ -225,7 +246,8 @@ function processLive(src) {
         // a big jump of the view means the balls must be re-acquired
         if (a === 1) { S.tracks = S.tracks.filter((x) => x.manual); S.ignore = []; }
       }
-      setCalibFromQuad(q, src.w, src.h); S.tableSeen = true;
+      if (!samePart) { S.tracks = S.tracks.filter((x) => x.manual); }
+      setCalibFromQuad(q, src.w, src.h, !!t.partial); S.tableSeen = true;
     } else {
       S.lost = (S.lost || 0) + 1;
       if (t.reason === 'cut') S.cut = true;
@@ -266,13 +288,13 @@ function analyzeFrozen(detectQuad) {
       S.calib = null; S.balls = [];
       toast('לא זיהיתי את השולחן. לחץ "פינות" וסמן ידנית את 4 הפינות');
       S.quad = defaultQuad(src.w, src.h);
-      setCalibFromQuad(S.quad, src.w, src.h);
+      setCalibFromQuad(S.quad, src.w, src.h, false);
       S.hue = 135;
       renderStatus();
       return;
     }
     S.hue = t.hue;
-    setCalibFromQuad(t.quad, src.w, src.h);
+    setCalibFromQuad(t.quad, src.w, src.h, !!t.partial);
   } else setCalibFromQuad(S.quad, src.w, src.h);
   const c = grabTable(src, S.calib, 2000);
   const dets = c ? detectBalls(c.img, S.calib, c.xf, c.hsv, { clothHue: S.hue }) : [];
@@ -344,9 +366,65 @@ function frame(ts) {
   requestAnimationFrame(frame);
 }
 
+function aimTarget(cw, ch) {
+  if (S.aim.locked) return S.aim.locked;
+  if (S.mode !== 'hand') return null;
+  const f = R.scr2fr({ x: cw / 2, y: ch / 2 });
+  const H = S.calib.Hbinv;
+  const Z = H[6] * f.x + H[7] * f.y + H[8];
+  const t = applyH(H, f);
+  // must be a point on the table in front of the camera
+  const back = applyH(S.calib.Hb, t);
+  if (!isFinite(t.x) || Math.hypot(back.x - f.x, back.y - f.y) > 2 || !R.zOk(t, S.calib.Hb) || !Z) return null;
+  return t;
+}
+
+function updateAim(cw, ch) {
+  const cue = S.balls.find((b) => b.color === 'white');
+  const T = aimTarget(cw, ch);
+  if (!cue || !T) { S.aim.res = null; return; }
+  let ang = Math.atan2(T.y - cue.y, T.x - cue.x);
+  if (!S.aim.locked && S.aim.ang != null) {
+    let d = ang - S.aim.ang; d = Math.atan2(Math.sin(d), Math.cos(d));
+    ang = S.aim.ang + d * (Math.abs(d) > 0.2 ? 1 : 0.35);
+  }
+  S.aim.ang = ang;
+  const power = S.set.power === 'auto' ? 3 : Number(S.set.power);
+  const tip = S.set.tip === 'auto' ? { x: 0, y: 0 } : S.set.tip;
+  const key = [Math.round(ang * 2000), power, tip.x, tip.y, S.set.elev, S.balls.map((b) => `${b.id}:${Math.round(b.x / 3)}:${Math.round(b.y / 3)}:${b.color}`).join(',')].join('|');
+  if (key === S.aim.key) return;
+  S.aim.key = key;
+  const dir = { x: Math.cos(ang), y: Math.sin(ang) };
+  const o = { tip, elev: Number(S.set.elev), hand: S.calib.pose ? S.calib.pose.hand : 1 };
+  if (S.set.power === 'auto') {
+    // softest power that still pots (with a little extra); otherwise medium
+    let res = null;
+    for (let pw = 1; pw <= 5; pw++) {
+      const r = simulateAim(S.balls, dir, { ...o, power: pw });
+      if (r && r.potted != null && r.cueScratch == null) { res = r; if (pw < 5) { const r2 = simulateAim(S.balls, dir, { ...o, power: pw + 1 }); if (r2 && r2.potted != null && r2.cueScratch == null) res = r2; } break; }
+    }
+    S.aim.res = res || simulateAim(S.balls, dir, { ...o, power: 3 });
+  } else S.aim.res = simulateAim(S.balls, dir, { ...o, power });
+}
+
+function aimActive() {
+  return S.aim.on && S.calib && !S.selId && !S.showRec && !S.editBalls && !S.editCorners
+    && !(S.mode === 'photo' && !S.frozen);
+}
+
+function aimText(a) {
+  if (!a) return '';
+  if (a.cueScratch != null || a.scratch != null) return '✗ הלבן נכנס לכיס – פאול';
+  if (!a.hitColor) return a.short ? '✗ חלש מדי – לא מגיע לכדור' : '✗ לא פוגע בכדור';
+  const nm = BALL_HE[a.hitColor];
+  if (a.potted != null) return `✓ ${nm} נכנס · חיתוך ${Math.round(a.cut)}° · כוח ${a.power}`;
+  return `✗ ${nm} לא נכנס · חיתוך ${Math.round(a.cut)}°`;
+}
+
 function drawOverlay(cw, ch) {
   const c = S.calib;
   if (!c) return;
+  R.calib = c;
   const live = !(S.mode === 'photo' && S.frozen);
   if (S.editCorners) R.quadHandles(S.quad, dragCorner);
   R.tableOutline(c, S.editCorners ? 0.9 : (live && S.mode === 'photo' ? 0.8 : 0.35));
@@ -355,6 +433,19 @@ function drawOverlay(cw, ch) {
   if (S.set.alts && cur) S.shots.slice(0, 4).forEach((s, i) => { if (i !== S.shotIdx) R.shot(c, s, S.balls, { faint: true }); });
   R.balls(c, S.balls, S.selId, S.editBalls);
   if (cur && !S.editBalls) R.shot(c, cur, S.balls, { label: shotBadge(cur) });
+  if (aimActive()) {
+    updateAim(cw, ch);
+    if (S.aim.res) {
+      R.aim(c, S.aim.res);
+      const good = S.aim.res.potted != null && S.aim.res.cueScratch == null && S.aim.res.scratch == null;
+      R.pill(cw / 2, ch - 128, aimText(S.aim.res), { size: 16, bold: true, color: good ? '#3dff7a' : '#ff6b6b', border: good ? '#3dff7a' : '#ff6b6b' });
+    } else if (!S.balls.some((b) => b.color === 'white')) {
+      R.pill(cw / 2, ch - 150, 'לא רואה את הלבן – גע בו', { size: 14 });
+    } else if (S.mode !== 'hand' && !S.aim.locked) {
+      R.pill(cw / 2, ch - 150, 'גע בשולחן כדי לכוון את הלבן לשם', { size: 14 });
+    }
+    if (S.mode === 'hand' && !S.aim.locked) R.crosshair(cw / 2, ch / 2, S.aim.res && S.aim.res.potted != null ? '#3dff7a' : '#ffffff');
+  }
   if (S.set.minimap) {
     const portrait = ch > cw;
     const w = portrait ? Math.min(220, cw * 0.5) : Math.min(260, cw * 0.3);
@@ -512,6 +603,7 @@ function renderStatus() {
   let t = `${S.mode === 'tripod' ? (S.locked ? '🔒 שולחן נעול' : 'שולחן זוהה') : 'שולחן'} · ${n} כדורים`;
   if (!white) t += ' · אין לבן';
   if (S.cut) { t += ' · השולחן חתוך – התרחק כדי שכל השולחן ייראה'; st.classList.add('warn'); }
+  else if (S.partial) { t += ' · זווית נמוכה (3 צדדים)'; st.classList.add('ok'); }
   else if (S.calib.elev < 14) { t += ' · הרם את הטלפון לדיוק'; st.classList.add('warn'); } else st.classList.add('ok');
   if (!S.selId && !S.showRec && n) t += ' · גע בכדור';
   st.textContent = t;
@@ -530,6 +622,8 @@ function renderActions() {
     if (!S.frozen) { a.append(btn('●', 'shutter', capturePhoto, 'צלם')); return; }
     a.append(btn('↺ צלם שוב', '', () => { S.frozen = null; S.editBalls = S.editCorners = false; S.selId = null; S.shots = []; S.showRec = false; renderPanel(); renderActions(); }));
     a.append(recBtn);
+    if (S.aim.locked) a.append(btn('🎯 שחרר כיוון', 'on', () => { S.aim.locked = null; S.aim.key = ''; renderActions(); }));
+    else if (S.mode === 'hand') a.append(btn('🎯 נעל כיוון', '', () => { lockAimFromCrosshair(); }));
     a.append(btn('◳ פינות', S.editCorners ? 'on' : '', toggleCorners));
     if (S.editCorners) a.append(btn('⟲ סובב', '', rotateTable));
     a.append(btn('✎ כדורים', S.editBalls ? 'on' : '', () => { S.editBalls = !S.editBalls; S.editCorners = false; renderPanel(); renderActions(); toast(S.editBalls ? 'גע בכדור לשינוי צבע/מחיקה, גע במקום ריק להוספה, גרור להזזה' : ''); }));
@@ -541,18 +635,31 @@ function renderActions() {
       renderActions();
     }));
     a.append(recBtn);
+    if (S.aim.locked) a.append(btn('🎯 שחרר כיוון', 'on', () => { S.aim.locked = null; S.aim.key = ''; renderActions(); }));
+    else if (S.mode === 'hand') a.append(btn('🎯 נעל כיוון', '', () => { lockAimFromCrosshair(); }));
     a.append(btn('◳ פינות', S.editCorners ? 'on' : '', toggleCorners));
     if (S.editCorners) a.append(btn('⟲ סובב', '', rotateTable));
   } else {
     a.append(recBtn);
+    if (S.aim.locked) a.append(btn('🎯 שחרר כיוון', 'on', () => { S.aim.locked = null; S.aim.key = ''; renderActions(); }));
+    else if (S.mode === 'hand') a.append(btn('🎯 נעל כיוון', '', () => { lockAimFromCrosshair(); }));
   }
+}
+
+function lockAimFromCrosshair() {
+  const cue = S.balls.find((b) => b.color === 'white');
+  if (!cue || S.aim.ang == null) { toast('אין כיוון לנעול – כוון את מרכז המסך לשולחן'); return; }
+  S.aim.locked = { x: cue.x + Math.cos(S.aim.ang) * 1000, y: cue.y + Math.sin(S.aim.ang) * 1000 };
+  S.aim.key = '';
+  toast('הכיוון ננעל – אפשר להניח את הטלפון ולשחק');
+  renderActions();
 }
 
 function toggleCorners() {
   S.editCorners = !S.editCorners; S.editBalls = false;
   if (S.editCorners) {
     if (S.mode === 'tripod') S.locked = true;
-    if (!S.quad) { const src = source(); if (src) { S.quad = defaultQuad(src.w, src.h); setCalibFromQuad(S.quad, src.w, src.h); } }
+    if (!S.quad) { const src = source(); if (src) { S.quad = defaultQuad(src.w, src.h); setCalibFromQuad(S.quad, src.w, src.h, false); } }
     toast('גרור כל פינה לקצה הבד הירוק (כולל הגומי). "סובב" אם האורך והרוחב התחלפו');
   }
   renderPanel(); renderActions();
@@ -574,7 +681,7 @@ function toast(msg) {
 }
 
 // ---------------- pointer interaction ----------------
-let dragCorner = -1, dragBall = null, downPt = null, moved = false, downT = 0, pressTimer = 0, longDone = false;
+let dragCorner = -1, dragBall = null, downPt = null, moved = false, downT = 0, pressTimer = 0, longDone = false, aimDrag = false;
 
 function evPt(e) { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
 
@@ -598,6 +705,7 @@ function screenToTable(p) {
 cv.addEventListener('pointerdown', (e) => {
   cv.setPointerCapture(e.pointerId);
   downPt = evPt(e); moved = false; downT = performance.now(); longDone = false;
+  aimDrag = !!(S.calib && !S.editCorners && !S.editBalls && !ballAtScreen(downPt));
   clearTimeout(pressTimer);
   if (!S.editCorners && !S.editBalls && S.calib) {
     const at = downPt;
@@ -626,6 +734,9 @@ cv.addEventListener('pointermove', (e) => {
     const src = source();
     const q = S.quad.slice(); q[dragCorner] = R.scr2fr(p);
     setCalibFromQuad(q, src.w, src.h);
+  } else if (aimDrag && moved && S.calib && (S.aim.locked || S.mode !== 'hand')) {
+    const t = screenToTable(p);
+    if (isFinite(t.x)) { S.aim.locked = t; S.aim.key = ''; S.selId = null; S.showRec = false; renderPanel(); }
   } else if (dragBall && moved && S.calib) {
     const t = screenToTable(p);
     dragBall.x = Math.min(TABLE.L - TABLE.R, Math.max(TABLE.R, t.x));
@@ -642,6 +753,7 @@ cv.addEventListener('pointerup', (e) => {
   downPt = null;
   if (longDone) return;
   if (moved) {
+    if (aimDrag && S.aim.locked) renderActions();
     if (wasCorner && S.mode === 'photo' && S.frozen) analyzeFrozen(false);
     if (wasBall) requestAnalysis(true);
     return;
@@ -658,9 +770,15 @@ cv.addEventListener('pointerup', (e) => {
     const r = inside ? tapFind(R.scr2fr(p), false) : null;
     const dup = r && S.balls.find((o) => Math.hypot(o.x - r.ball.x, o.y - r.ball.y) < TABLE.R * 1.2);
     if (r && dup) b = dup;
-    else if (r && (r.found || !b) && (!b || dScr(r.ball) < dScr(b))) {
+    else if (r && r.found && (!b || dScr(r.ball) < dScr(b))) {
       b = commitTap(r.ball, r.found).ball;
-      toast(r.found ? `סימנתי ${BALL_HE[b.color]} · לחיצה ארוכה לשינוי צבע` : `סימנתי כדור ידנית (${BALL_HE[b.color]}) · לחיצה ארוכה לשינוי צבע`);
+      toast(`סימנתי ${BALL_HE[b.color]} · לחיצה ארוכה לשינוי צבע`);
+    } else if (!b && inside) {
+      // empty cloth: aim the white there
+      S.aim.locked = t; S.aim.key = ''; S.selId = null; S.showRec = false;
+      toast('הלבן מכוון לנקודה הזו · גרור לשינוי · לחיצה ארוכה להוספת כדור');
+      renderPanel(); renderActions(); renderStatus();
+      return;
     }
   }
   if (b) {
@@ -770,6 +888,7 @@ bindSeg('#segPower', 'power');
 function setMode(m) {
   S.mode = m;
   S.frozen = null; S.editBalls = false; S.editCorners = false; S.locked = false;
+  S.aim = { on: true, locked: null, ang: null, res: null, key: '' }; S.partial = false;
   S.balls = []; S.tracks = []; S.ignore = []; S.lost = 0; S.selId = null; S.shots = []; S.showRec = false; S.quad = null; S.calib = null; S.orient = 'auto'; S.quadHistory = [];
   document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
   const tips = {

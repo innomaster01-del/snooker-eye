@@ -139,10 +139,19 @@ function hullToQuad(hull, w = 1e9, h = 1e9) {
     P.splice(bi, 1);
   }
   const onB = (p) => (p.x < 2.5 ? 1 : 0) | (p.x > w - 2.5 ? 2 : 0) | (p.y < 1.5 ? 4 : 0) | (p.y > h - 1.5 ? 8 : 0);
-  const edges = P.map((p, i) => ({ i, a: p, b: P[(i + 1) % P.length], len: Math.hypot(P[(i + 1) % P.length].x - p.x, P[(i + 1) % P.length].y - p.y) }))
-    // edges running along the image border are not table sides (table cut off)
-    .filter((e) => !(onB(e.a) & onB(e.b)));
-  const top = edges.slice().sort((a, b) => b.len - a.len).slice(0, 4).sort((a, b) => a.i - b.i);
+  const allEdges = P.map((p, i) => ({ i, a: p, b: P[(i + 1) % P.length], len: Math.hypot(P[(i + 1) % P.length].x - p.x, P[(i + 1) % P.length].y - p.y) }));
+  allEdges.forEach((e) => { e.border = !!(onB(e.a) & onB(e.b)); });
+  // edges running along the image border are not table sides (table cut off)
+  const edges = allEdges.filter((e) => !e.border);
+  const byLen = edges.slice().sort((a, b) => b.len - a.len);
+  const anyBorder = allEdges.some((e) => e.border);
+  const med3 = byLen.length >= 3 ? byLen[1].len : 0;
+  const fourthWeak = byLen.length < 4 || byLen[3].len < 0.3 * med3;
+  if (byLen.length >= 3 && anyBorder && fourthWeak) {
+    const pp = partialFrom(byLen.slice(0, 3).sort((a, b) => a.i - b.i), allEdges);
+    if (pp) return { partial: pp };
+  }
+  const top = byLen.slice(0, 4).sort((a, b) => a.i - b.i);
   if (top.length < 4) return null;
   const quad = [];
   for (let k = 0; k < 4; k++) {
@@ -151,8 +160,27 @@ function hullToQuad(hull, w = 1e9, h = 1e9) {
     if (!p) return null;
     quad.push(p);
   }
-  // quad corner k is between edge k and k+1: rotate so corner order follows the hull
-  return quad;
+  return { quad };
+}
+
+// Three table sides visible (near cushion out of the frame, e.g. a low view
+// from behind the cue ball). Returns 4 control points in a fixed order:
+// [lowA, A, B, lowB] where A,B are the far corners and low* lie on the sides.
+function partialFrom(three, allEdges) {
+  const n = allEdges.length;
+  const gapHasBorder = (from, to) => { for (let k = (from + 1) % n; k !== to; k = (k + 1) % n) if (allEdges[k].border) return true; return false; };
+  const [e0, e1, e2] = three;
+  let mid, s1, s2;
+  if (gapHasBorder(e2.i, e0.i)) { mid = e1; s1 = e0; s2 = e2; }
+  else if (gapHasBorder(e0.i, e1.i)) { mid = e2; s1 = e1; s2 = e0; }
+  else if (gapHasBorder(e1.i, e2.i)) { mid = e0; s1 = e2; s2 = e1; }
+  else return null;
+  const A = lineIntersect(s1.a, s1.b, mid.a, mid.b), B = lineIntersect(mid.a, mid.b, s2.a, s2.b);
+  if (!A || !B) return null;
+  const far = (e, P0) => (Math.hypot(e.a.x - P0.x, e.a.y - P0.y) > Math.hypot(e.b.x - P0.x, e.b.y - P0.y) ? e.a : e.b);
+  let pts = [far(s1, A), A, B, far(s2, B)];
+  if (A.x > B.x) pts = [pts[3], pts[2], pts[1], pts[0]]; // canonical: far-left corner second
+  return pts;
 }
 
 // Detect the playing-cloth quadrilateral. img = ImageData at processing scale.
@@ -174,8 +202,14 @@ export function detectTable(img, scaleBack = 1, hsvIn = null) {
   const pts = [];
   for (let y = 0; y < h; y++) if (maxX[y] >= 0) { pts.push({ x: minX[y], y: y + 0.5 }); pts.push({ x: maxX[y] + 1, y: y + 0.5 }); }
   const hull = convexHull(pts);
-  const quad = hullToQuad(hull, w, h);
-  if (!quad) return { ok: false, reason: 'cut', hue };
+  const hq = hullToQuad(hull, w, h);
+  if (!hq) return { ok: false, reason: 'cut', hue };
+  if (hq.partial) {
+    const P = hq.partial;
+    if (Math.hypot(P[2].x - P[1].x, P[2].y - P[1].y) < w * 0.08) return { ok: false, reason: 'cut', hue };
+    return { ok: true, hue, partial: true, quad: P.map((p) => ({ x: p.x * scaleBack, y: p.y * scaleBack })) };
+  }
+  const quad = hq.quad;
   // must be a convex quadrilateral
   let sgn = 0;
   for (let i = 0; i < 4; i++) {
@@ -243,7 +277,71 @@ export function calibrate(quad, frameW, frameH, margin = 45, orient = 'auto') {
   const elev = elevationDeg(pose);
   return {
     H, Hinv: invH(H), Hb, Hbinv: invH(Hb), pose, f, elev, orient: pick.k, quad, margin, frameW, frameH,
-    focalOk: pick.plausible,
+    focalOk: pick.plausible, partial: false, zs: Math.sign(H[6] * TABLE.L / 2 + H[7] * TABLE.W / 2 + H[8]) || 1, zsb: Math.sign(Hb[6] * TABLE.L / 2 + Hb[7] * TABLE.W / 2 + Hb[8]) || 1,
+  };
+}
+
+// Calibration from three sides (far side + the two sides running towards the
+// camera) and an assumed focal length. pts = [lowA, A, B, lowB] (frame coords).
+// orient 0: far side is a short cushion (you look along the table),
+// orient 1: far side is a long cushion (you look across it).
+export function calibratePartial(pts, frameW, frameH, margin = 45, orient = 'auto', fRatio = 0.72) {
+  const { L, W, R } = TABLE, c = margin;
+  const f = fRatio * Math.max(frameW, frameH), cx = frameW / 2, cy = frameH / 2;
+  const P3 = (p) => [p.x, p.y, 1];
+  const cr = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dt = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const nz = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return a.map((x) => x / l); };
+  const Ki = (q) => [(q[0] - cx * q[2]) / f, (q[1] - cy * q[2]) / f, q[2]];
+  const [lowA, A, B, lowB] = pts;
+  const lA = cr(P3(lowA), P3(A)), lB = cr(P3(B), P3(lowB)), lF = cr(P3(A), P3(B));
+  let d1 = nz(Ki(cr(lA, lB)));
+  if (d1[2] < 0) d1 = d1.map((x) => -x);
+  const m = [f * lF[0], f * lF[1], cx * lF[0] + cy * lF[1] + lF[2]];
+  let d2 = nz(cr(m, d1));
+  let n = nz(cr(d1, d2));
+  const rA = Ki(P3(A)), rB = Ki(P3(B));
+  let A3 = rA.map((x) => x * (-1 / dt(n, rA)));
+  if (A3[2] < 0) { n = n.map((x) => -x); A3 = rA.map((x) => x * (-1 / dt(n, rA))); }
+  let B3 = rB.map((x) => x * (-1 / dt(n, rB)));
+  if (!isFinite(A3[0]) || !isFinite(B3[0]) || A3[2] <= 0 || B3[2] <= 0) return null;
+  let e2 = [B3[0] - A3[0], B3[1] - A3[1], B3[2] - A3[2]];
+  const pr = dt(e2, d1); e2 = nz([e2[0] - pr * d1[0], e2[1] - pr * d1[1], e2[2] - pr * d1[2]]);
+  const span = Math.hypot(B3[0] - A3[0], B3[1] - A3[1], B3[2] - A3[2]);
+  const build = (k) => {
+    const farLen = k === 0 ? W : L, depth = k === 0 ? L : W;
+    const s = (farLen + 2 * c) / span;
+    const a3 = A3.map((x) => x * s);
+    // X(x,y) = X0 + x*colX + y*colY
+    let colX, colY, X0;
+    if (k === 0) { colX = d1; colY = e2; X0 = a3.map((v2, i) => v2 - (L + c) * d1[i] + c * e2[i]); }
+    else { colX = e2; colY = d1; X0 = a3.map((v2, i) => v2 + c * e2[i] - (W + c) * d1[i]); }
+    const K = (v3) => [f * v3[0] + cx * v3[2], f * v3[1] + cy * v3[2], v3[2]];
+    const a = K(colX), b = K(colY), o = K(X0);
+    const H = [a[0], b[0], o[0], a[1], b[1], o[1], a[2], b[2], o[2]];
+    // near side should not be inside the picture (we did not see it)
+    const near = k === 0 ? [{ x: -c, y: -c }, { x: -c, y: W + c }] : [{ x: -c, y: -c }, { x: L + c, y: -c }];
+    let visible = 0;
+    for (const q of near) {
+      const Z = H[6] * q.x + H[7] * q.y + H[8];
+      if (Z <= 0) continue;
+      const pp = applyH(H, q);
+      if (pp.x > 0 && pp.x < frameW && pp.y > 0 && pp.y < frameH - 4) visible++;
+    }
+    return { k, H, visible, depth };
+  };
+  const cands = [build(0), build(1)];
+  let pick;
+  if (orient === 0 || orient === 1) pick = cands[orient];
+  else pick = cands[0].visible <= cands[1].visible ? cands[0] : cands[1];
+  const H = pick.H;
+  const pose = poseFromH(H, f, cx, cy);
+  const Hb = liftedH(pose, R);
+  const quadFull = [{ x: -c, y: -c }, { x: L + c, y: -c }, { x: L + c, y: W + c }, { x: -c, y: W + c }].map((q) => applyH(H, q));
+  return {
+    H, Hinv: invH(H), Hb, Hbinv: invH(Hb), pose, f, elev: elevationDeg(pose), orient: pick.k, quad: pts, quadFull,
+    margin, frameW, frameH, focalOk: false, partial: true,
+    zs: Math.sign(H[6] * L / 2 + H[7] * W / 2 + H[8]) || 1, zsb: Math.sign(Hb[6] * L / 2 + Hb[7] * W / 2 + Hb[8]) || 1,
   };
 }
 
@@ -357,15 +455,20 @@ export function detectBalls(img, calib, xfIn, hsvIn = null, opts = {}) {
   const corners = [{ x: -M, y: -M }, { x: L + M, y: -M }, { x: L + M, y: W + M }, { x: -M, y: W + M }].map((p) => applyH(Hp, p));
   const lc = [{ x: 0, y: 0 }, { x: L, y: 0 }, { x: L, y: W }, { x: 0, y: W }].map((p) => applyH(mulH(Sc, liftedH(calib.pose, 2 * R)), p));
   const all = corners.concat(lc);
-  const bx0 = Math.max(0, Math.floor(Math.min(...all.map((p) => p.x)))), bx1 = Math.min(w - 1, Math.ceil(Math.max(...all.map((p) => p.x))));
-  const by0 = Math.max(0, Math.floor(Math.min(...all.map((p) => p.y)))), by1 = Math.min(h - 1, Math.ceil(Math.max(...all.map((p) => p.y))));
+  let bx0 = Math.max(0, Math.floor(Math.min(...all.map((p) => p.x)))), bx1 = Math.min(w - 1, Math.ceil(Math.max(...all.map((p) => p.x))));
+  let by0 = Math.max(0, Math.floor(Math.min(...all.map((p) => p.y)))), by1 = Math.min(h - 1, Math.ceil(Math.max(...all.map((p) => p.y))));
+  if (calib.partial || !all.every((p) => isFinite(p.x) && isFinite(p.y))) { bx0 = 0; by0 = 0; bx1 = w - 1; by1 = h - 1; }
   if (bx1 <= bx0 + 4 || by1 <= by0 + 4) return [];
+  // sign of the inverse mapping for pixels that really lie on the table
+  const cRef = applyH(Hp, { x: L / 2, y: W / 2 });
+  const zRef = Math.sign(Hpinv[6] * cRef.x + Hpinv[7] * cRef.y + Hpinv[8]) || 1;
   // 1. region pixels (inside the cushion lines, small margin)
   const inReg = new Uint8Array(w * h);
   const idxs = [];
   const [a0, a1, a2, a3, a4, a5, a6, a7, a8] = Hpinv;
   for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++) {
     const X = a0 * x + a1 * y + a2, Y = a3 * x + a4 * y + a5, Z = a6 * x + a7 * y + a8;
+    if (Z * zRef <= 0) continue;
     const tx = X / Z, ty = Y / Z;
     if (tx < -M || tx > L + M || ty < -M || ty > W + M) continue;
     const i = y * w + x; inReg[i] = 1; idxs.push(i);

@@ -6,9 +6,10 @@ import { BALL_VALUE } from './vision.js';
 
 const { L, W, R } = TABLE;
 const D2 = 2 * R;
-const G = 9810, MU_S = 0.2, MU_R = 0.012, A_R = MU_R * G, E_CUSH = 0.72;
-export const POWER_DIST = [0, 600, 1500, 3000, 5000, 8000]; // free rolling distance per power level
-const speedFor = (p) => Math.sqrt(2 * A_R * POWER_DIST[p]);
+const G = 9810, MU_S = 0.2, MU_R = 0.009, A_R = MU_R * G, E_CUSH = 0.72;
+export const POWER_DIST = [0, 800, 2000, 4000, 7000, 12000]; // free rolling distance per power level
+// cue speed such that a centre-ball hit rolls POWER_DIST after the skid (skid costs 2/7 of the speed)
+const speedFor = (p) => 1.4 * Math.sqrt(2 * A_R * POWER_DIST[p]);
 
 export const SPIN_HE = { follow: 'עליון (follow)', stun: 'סטופ (stun)', draw: 'אחורי (draw)' };
 export const COLOR_ORDER = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
@@ -307,7 +308,8 @@ export function spinName(s) { return s > 0.55 ? 'follow' : (s > -0.2 ? 'stun' : 
 function throwDeg(cutDeg, s) {
   const c = cutDeg * Math.PI / 180;
   const base = Math.min(2.8, 6.5 * Math.sin(c) * Math.cos(c));
-  return base * (Math.abs(s) < 0.3 ? 1 : 0.55);
+  // a rolling ball throws far less than a stunned one
+  return base * (Math.abs(s) < 0.3 ? 1 : (s > 0.8 ? 0.25 : 0.5));
 }
 
 // Deflection of the cue ball by side spin: squirt (away from the side used)
@@ -337,7 +339,8 @@ export function playShot(shot, balls, power, tip, elevDeg = 8, hand = 1) {
     vObj = v1 * Math.cos(shot.cut2 * Math.PI / 180) * 0.95;
   }
   const need = 2 * A_R * (shot.objDist + 40) / Math.pow(E_CUSH, 2 * (shot.objCush || 0));
-  const objReach = vObj * vObj >= need;
+  // the object ball starts without spin: it skids and keeps 5/7 of its speed
+  const objReach = (vObj * 5 / 7) ** 2 >= need;
   const dIn = shot.dIn, u = shot.u;
   let t = v.sub(dIn, v.mul(u, v.dot(dIn, u)));
   const tl = v.len(t);
@@ -442,4 +445,93 @@ export function analyze(balls, opts = {}) {
   }
   out.sort((a, b) => b.score - a.score);
   return out.slice(0, limit);
+}
+
+// ---------- live aim: shoot the cue ball in direction `dir` ----------
+function rayHits(p, d, balls, ignore) {
+  let best = null;
+  for (const b of balls) {
+    if (ignore.includes(b.id)) continue;
+    const fx = p.x - b.x, fy = p.y - b.y;
+    const bq = fx * d.x + fy * d.y, cq = fx * fx + fy * fy - D2 * D2;
+    const disc = bq * bq - cq;
+    if (disc < 0) continue;
+    const t = -bq - Math.sqrt(disc);
+    if (t > 0.01 && (!best || t < best.t)) best = { t, ball: b };
+  }
+  return best;
+}
+
+function rayCushion(p, d) {
+  let best = null;
+  const tryT = (t, n) => { if (t > 0.01 && (!best || t < best.t)) best = { t, n }; };
+  if (d.x < 0) tryT((R - p.x) / d.x, { x: 1, y: 0 });
+  if (d.x > 0) tryT((L - R - p.x) / d.x, { x: -1, y: 0 });
+  if (d.y < 0) tryT((R - p.y) / d.y, { x: 0, y: 1 });
+  if (d.y > 0) tryT((W - R - p.y) / d.y, { x: 0, y: -1 });
+  return best;
+}
+
+function pocketOnSegment(a, b) {
+  for (const pk of POCKETS) {
+    const near = (q) => (pk.kind === 'corner'
+      ? Math.hypot(q.x - pk.x, q.y - pk.y) < 70
+      : Math.abs(q.x - pk.x) < 42 && Math.abs(q.y - pk.y) < R + 4);
+    // the end point of a straight cushion run is where a pocket can swallow the ball
+    if (near(b)) return pk.id;
+  }
+  return null;
+}
+
+export function simulateAim(balls, dir, opts = {}) {
+  const { power = 3, tip = { x: 0, y: 0 }, elev = 8, hand = 1 } = opts;
+  const cue = balls.find((b) => b.color === 'white');
+  if (!cue) return null;
+  let p = { x: cue.x, y: cue.y }, d = v.norm(dir);
+  const pre = [{ ...p }];
+  const v0 = speedFor(power);
+  const maxRun = POWER_DIST[power] * 1.15;
+  let run = 0, cush = 0, hit = null, scratch = null;
+  for (let seg = 0; seg < 5; seg++) {
+    const hb = rayHits(p, d, balls, [cue.id]);
+    const hc = rayCushion(p, d);
+    const tb = hb ? hb.t : Infinity, tc = hc ? hc.t : Infinity;
+    const t = Math.min(tb, tc);
+    if (!isFinite(t)) break;
+    if (run + t > maxRun) { p = v.add(p, v.mul(d, maxRun - run)); pre.push({ ...p }); run = maxRun; break; }
+    const q = v.add(p, v.mul(d, t));
+    run += t;
+    if (tb <= tc) { pre.push(q); hit = hb.ball; p = q; break; }
+    pre.push(q);
+    const pk = pocketOnSegment(p, q);
+    if (pk != null) { scratch = pk; p = q; break; }
+    // reflect off the cushion
+    const dn = v.dot(d, hc.n);
+    d = v.norm(v.sub(d, v.mul(hc.n, 2 * dn)));
+    p = q; cush++;
+  }
+  const res = { pre, hit: hit ? hit.id : null, hitColor: hit ? hit.color : null, scratch, cush, dirIn: d, power };
+  if (!hit) return res;
+  const ap = approach(v0, tip.y, run);
+  if (!ap.reach) { res.hit = null; res.short = true; return res; }
+  const loss = Math.pow(0.8, cush);
+  const vc = ap.vc * loss, wc = ap.wc * loss;
+  const G = p;
+  let n = v.norm(v.sub(hit, G));
+  const cosT = Math.max(0, Math.min(1, v.dot(d, n)));
+  const cut = Math.acos(cosT) * 180 / Math.PI;
+  let t = v.sub(d, v.mul(n, v.dot(d, n)));
+  const tl = v.len(t); t = tl > 1e-6 ? v.mul(t, 1 / tl) : { x: 0, y: 0 };
+  const sRatio = vc > 0 ? wc / vc : 0;
+  const thr = throwDeg(cut, sRatio) * Math.PI / 180;
+  const nObj = v.norm(v.add(n, v.mul(t, Math.tan(thr))));
+  const vObj = vc * cosT * 0.95;
+  const ignoreObj = [cue.id, hit.id];
+  const obj = simulateCue({ x: hit.x, y: hit.y }, v.mul(nObj, vObj), { x: 0, y: 0 }, balls, ignoreObj);
+  const side0 = -hand * 2.5 * tip.x * v0 * Math.exp(-ap.t / 3) * loss;
+  const after = simulateCue(G, v.mul(t, vc * Math.sin(Math.acos(cosT))), v.mul(d, wc), balls, ignoreObj, side0);
+  return {
+    ...res, ghost: G, cut, objPath: obj.path, potted: obj.scratch, objKiss: obj.kiss,
+    after, cueScratch: after.scratch, spinKind: spinName(sRatio), throwDeg: thr * 180 / Math.PI,
+  };
 }
